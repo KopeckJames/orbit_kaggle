@@ -1,14 +1,18 @@
 """
-Orbit Wars — Multi-Agent Competitive System
+Orbit Wars — Multi-Agent Competitive System v3
 
-Architecture (blackboard pattern):
-  GameState        — parses obs, utility math, per-planet ship reservation
-  DefenseAgent     — reinforce planets under incoming attack          (priority 10)
-  ExpansionAgent   — capture neutral planets by production/dist       (priority 5)
-  CometAgent       — capture high-production transient neutrals       (priority 4)
-  AttackAgent      — attack enemy planets with travel-time garrison   (priority 3+)
-  ConsolidationAgent — funnel idle ships toward the front             (priority 1)
-  Coordinator      — collects proposals, deconflicts, returns moves
+Architecture (strict blackboard pattern):
+  GameState           — parses obs, orbital math, per-planet reservation
+  DefenseAgent        — reinforce planets under attack             (priority 10)
+  ExpansionAgent      — capture neutral planets, multi-fleet/turn  (priority 5)
+  AttackAgent         — attack enemies w/ travel-time garrison     (priority 3+)
+  ConsolidationAgent  — funnel idle ships to productive planets    (priority 1)
+  Coordinator         — sorts proposals by priority, reserves all ships
+
+Key invariant: ONLY the Coordinator calls gs.reserve(). Agents use local
+tracking dicts so they don't double-propose the same target/ships.
+Coordinator uses strict allocation for capture proposals (must send exact
+amount) and partial allocation for defense/consolidation.
 """
 
 import math
@@ -18,12 +22,14 @@ from typing import List, Tuple, Optional, Dict
 # CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 SUN_X, SUN_Y  = 50.0, 50.0
-SUN_RADIUS    = 5.0         # conservative — ships that cross this are destroyed
+SUN_RADIUS    = 5.5
 INNER_THRESH  = 30.0        # planets within this dist of sun rotate
-MAX_SPEED     = 6.0         # speed = min(fleet_size, 6)  units/turn
-KEEP_SHIPS    = 3           # always leave this many ships per planet
+MAX_SPEED     = 6.0         # speed = min(fleet_size, 6) units/turn
 MIN_FLEET     = 6           # minimum fleet for maximum travel speed
+KEEP_SHIPS    = 1           # always keep at least this many on each planet
 AIM_ITERS     = 10          # Newton iterations for rotating-planet intercept
+ATTACK_RATIO  = 1.5         # send 1.5× projected enemy garrison
+MAX_FLEETS_PER_SRC = 4      # max fleets from one planet per turn
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -47,14 +53,15 @@ class Fleet:
 
 
 class Proposal:
-    __slots__ = ('from_id', 'angle', 'ships', 'priority', 'agent')
-    def __init__(self, from_id, angle, ships, priority, agent):
+    __slots__ = ('from_id', 'angle', 'ships', 'priority', 'agent', 'strict')
+    def __init__(self, from_id, angle, ships, priority, agent, strict=True):
         self.from_id = from_id;  self.angle = angle
-        self.ships = ships;      self.priority = priority;  self.agent = agent
+        self.ships = ships;      self.priority = priority
+        self.agent = agent;      self.strict = strict  # exact send required?
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# GAME STATE  —  shared blackboard read by all agents
+# GAME STATE
 # ══════════════════════════════════════════════════════════════════════════════
 
 class GameState:
@@ -104,7 +111,7 @@ class GameState:
         return self.dist(p.x, p.y, SUN_X, SUN_Y) < INNER_THRESH
 
     def pos_at(self, p: Planet, t: float) -> Tuple[float, float]:
-        """Predicted (x, y) of planet p after t turns (handles orbital rotation)."""
+        """Predicted (x, y) of planet p after t turns."""
         if not self.is_inner(p) or self.angular_velocity == 0:
             return p.x, p.y
         r = self.dist(p.x, p.y, SUN_X, SUN_Y)
@@ -114,9 +121,11 @@ class GameState:
     def aim(self, sx: float, sy: float, target: Planet, ships: int
             ) -> Tuple[float, float, float, float]:
         """
-        Iteratively solve for the intercept angle to a (possibly rotating) planet.
+        Iterative intercept for a rotating planet.
         Returns (angle_rad, intercept_x, intercept_y, travel_time).
+        Uses correct fleet size for travel-time calculation.
         """
+        ships = max(1, ships)
         tx, ty = target.x, target.y
         for _ in range(AIM_ITERS):
             t = self.ttime(sx, sy, tx, ty, ships)
@@ -128,7 +137,6 @@ class GameState:
         return math.atan2(ty - sy, tx - sx), tx, ty, t_final
 
     def hits_sun(self, x1: float, y1: float, x2: float, y2: float) -> bool:
-        """True if the straight-line path from (x1,y1) to (x2,y2) passes through the sun."""
         dx, dy = x2 - x1, y2 - y1
         len2 = dx * dx + dy * dy
         if len2 < 1e-9:
@@ -136,7 +144,7 @@ class GameState:
         t = max(0.0, min(1.0, ((SUN_X - x1) * dx + (SUN_Y - y1) * dy) / len2))
         return self.dist(x1 + t * dx, y1 + t * dy, SUN_X, SUN_Y) < SUN_RADIUS
 
-    # ── Ship budget (per-turn reservation system) ─────────────────────────────
+    # ── Ship budget (managed exclusively by Coordinator) ──────────────────────
     def avail(self, pid: int) -> int:
         p = self._pmap.get(pid)
         if p is None:
@@ -146,48 +154,40 @@ class GameState:
     def reserve(self, pid: int, n: float):
         self._reserved[pid] = self._reserved.get(pid, 0) + n
 
-    # ── Fleet threat analysis ─────────────────────────────────────────────────
+    # ── Fleet intelligence ────────────────────────────────────────────────────
     def fleet_toward(self, f: Fleet, p: Planet, tol: float = 0.25) -> bool:
-        """True if fleet f appears to be heading toward planet p."""
-        exp_angle = math.atan2(p.y - f.y, p.x - f.x)
-        diff = abs(f.angle - exp_angle) % (2 * math.pi)
+        exp = math.atan2(p.y - f.y, p.x - f.x)
+        diff = abs(f.angle - exp) % (2 * math.pi)
         return min(diff, 2 * math.pi - diff) < tol
 
     def incoming(self, planet: Planet, friendly: bool) -> float:
-        """Sum of fleet ships (friendly or enemy) apparently aimed at planet."""
         total = 0.0
         for f in self.fleets:
-            is_mine = (f.owner == self.player)
-            if friendly != is_mine:
+            if (f.owner == self.player) != friendly:
                 continue
             if self.fleet_toward(f, planet):
                 total += f.ships
         return total
 
-    # ── Garrison projection ───────────────────────────────────────────────────
-    def future_garrison(self, p: Planet, turns: float) -> float:
-        """Rough garrison estimate turns steps from now."""
-        base = p.ships + (p.production * turns if p.owner >= 0 else 0)
-        return base - self.incoming(p, friendly=False) + self.incoming(p, friendly=True)
-
-    # ── Economy snapshot ──────────────────────────────────────────────────────
+    # ── Snapshot helpers ──────────────────────────────────────────────────────
     @property
     def my_production(self) -> float:
         return sum(p.production for p in self.mine)
 
     @property
-    def my_total_ships(self) -> float:
-        mine_ships  = sum(p.ships for p in self.mine)
-        mine_fleets = sum(f.ships for f in self.fleets if f.owner == self.player)
-        return mine_ships + mine_fleets
+    def enemy_production(self) -> float:
+        return sum(p.production for p in self.enemies)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AGENTS
+# AGENTS  (never call gs.reserve; only read gs.avail as a hint)
 # ══════════════════════════════════════════════════════════════════════════════
 
 class DefenseAgent:
-    """Detect incoming enemy fleets and reinforce threatened planets."""
+    """
+    Detect incoming enemy fleets, compute shortfall, send minimum reinforcements.
+    Uses strict=False so coordinator sends whatever ships are available.
+    """
 
     def propose(self, gs: GameState) -> List[Proposal]:
         props = []
@@ -198,13 +198,10 @@ class DefenseAgent:
             shortfall = int(threat - planet.ships) + KEEP_SHIPS + 1
             if shortfall <= 0:
                 continue
-            sources = sorted(
-                [p for p in gs.mine if p.id != planet.id],
-                key=lambda p: gs.dist(p.x, p.y, planet.x, planet.y)
-            )
-            for src in sources:
-                if shortfall <= 0:
-                    break
+
+            for src in sorted(gs.mine, key=lambda p: gs.dist(p.x, p.y, planet.x, planet.y)):
+                if src.id == planet.id or shortfall <= 0:
+                    continue
                 av = gs.avail(src.id)
                 send = min(av, shortfall)
                 if send < 1:
@@ -212,19 +209,23 @@ class DefenseAgent:
                 angle, tx, ty, _ = gs.aim(src.x, src.y, planet, send)
                 if gs.hits_sun(src.x, src.y, tx, ty):
                     continue
-                props.append(Proposal(src.id, angle, send, priority=10.0, agent='defense'))
+                props.append(Proposal(src.id, angle, send,
+                                      priority=10.0, agent='defense', strict=False))
                 shortfall -= send
         return props
 
 
 class ExpansionAgent:
-    """Capture neutral planets, scored by production / (dist * ships_needed)."""
+    """
+    Capture neutral planets scored by production / (dist × ships_needed).
+    Proposes up to MAX_FLEETS_PER_SRC fleets per source per turn.
+    Uses local source_used tracking (no gs.reserve calls).
+    """
 
     def propose(self, gs: GameState) -> List[Proposal]:
         if not gs.neutrals:
             return []
 
-        # Fleet coverage already en route to each neutral
         en_route: Dict[int, float] = {}
         for f in gs.fleets:
             if f.owner == gs.player:
@@ -232,85 +233,56 @@ class ExpansionAgent:
                     if gs.fleet_toward(f, p):
                         en_route[p.id] = en_route.get(p.id, 0) + f.ships
 
+        committed: Dict[int, float] = {}   # target_id → ships this turn
+        src_used:  Dict[int, float] = {}   # src_id → ships this turn (local only)
         props = []
-        proposed: Dict[int, float] = {}  # within-turn dedup
 
-        for src in gs.mine:
-            av = gs.avail(src.id)
-            if av < MIN_FLEET:
-                continue
-
-            best_score, best_prop = -1.0, None
-            for target in gs.neutrals:
-                angle, tx, ty, t = gs.aim(src.x, src.y, target, av)
-                if gs.hits_sun(src.x, src.y, tx, ty):
-                    continue
-
-                needed = max(MIN_FLEET, int(target.ships) + 1)
-                covered = en_route.get(target.id, 0) + proposed.get(target.id, 0)
-                remaining = max(0, needed - covered)
-                if remaining == 0 or remaining > av:
-                    continue
-
-                dist = gs.dist(src.x, src.y, tx, ty)
-                score = target.production / ((dist + 1) * (remaining + 1))
-                if score > best_score:
-                    best_score = score
-                    best_prop = Proposal(src.id, angle, remaining,
-                                        priority=5.0 + score, agent='expansion')
-                    best_target_id = target.id
-
-            if best_prop is not None:
-                props.append(best_prop)
-                proposed[best_target_id] = proposed.get(best_target_id, 0) + best_prop.ships
-
-        return props
-
-
-class CometAgent:
-    """Opportunistically capture high-production neutral planets (comets)."""
-    COMET_PROD_THRESHOLD = 0.0   # any producing neutral qualifies
-    MAX_DIST = 40.0
-
-    def propose(self, gs: GameState) -> List[Proposal]:
-        comets = sorted(
-            [p for p in gs.neutrals if p.production > self.COMET_PROD_THRESHOLD],
-            key=lambda p: -p.production
-        )
-        props = []
-        for comet in comets[:3]:
-            candidates = sorted(
-                gs.mine,
-                key=lambda p: gs.dist(p.x, p.y, comet.x, comet.y)
-            )
-            for src in candidates:
-                if gs.dist(src.x, src.y, comet.x, comet.y) > self.MAX_DIST:
+        for src in sorted(gs.mine, key=lambda p: -p.ships):
+            for _ in range(MAX_FLEETS_PER_SRC):
+                # Local budget estimate (coordinator may reduce this further)
+                budget = max(0, gs.avail(src.id) - src_used.get(src.id, 0))
+                if budget < MIN_FLEET:
                     break
-                av = gs.avail(src.id)
-                needed = max(MIN_FLEET, int(comet.ships) + 1)
-                if av < needed:
-                    continue
-                angle, tx, ty, _ = gs.aim(src.x, src.y, comet, needed)
-                if gs.hits_sun(src.x, src.y, tx, ty):
-                    continue
-                props.append(Proposal(src.id, angle, needed,
-                                      priority=4.0 + comet.production, agent='comet'))
-                break  # one source per comet
+
+                best_score, best_prop, best_tid = -1.0, None, -1
+                for target in gs.neutrals:
+                    needed = max(MIN_FLEET, int(target.ships) + 1)
+                    covered = en_route.get(target.id, 0) + committed.get(target.id, 0)
+                    remaining = max(0, needed - covered)
+                    if remaining == 0 or remaining > budget:
+                        continue
+                    angle, tx, ty, _ = gs.aim(src.x, src.y, target, remaining)
+                    if gs.hits_sun(src.x, src.y, tx, ty):
+                        continue
+                    dist = gs.dist(src.x, src.y, tx, ty)
+                    score = target.production / ((dist + 1) * (remaining + 1))
+                    if score > best_score:
+                        best_score = score
+                        best_prop = Proposal(src.id, angle, remaining,
+                                             priority=5.0 + score,
+                                             agent='expansion', strict=True)
+                        best_tid = target.id
+
+                if best_prop is None:
+                    break
+
+                props.append(best_prop)
+                committed[best_tid] = committed.get(best_tid, 0) + best_prop.ships
+                src_used[src.id] = src_used.get(src.id, 0) + best_prop.ships
+
         return props
 
 
 class AttackAgent:
-    """Attack enemy planets; adjusts needed ships for travel-time garrison growth."""
-    RATIO = 1.6   # we aim for 1.6× the projected enemy garrison
+    """
+    Attack enemy planets when we can project enough ships to overwhelm garrison.
+    Proposes up to MAX_FLEETS_PER_SRC fleets per source per turn.
+    """
 
     def propose(self, gs: GameState) -> List[Proposal]:
         if not gs.enemies:
             return []
 
-        props = []
-        # Track what we've already committed toward each enemy this turn
-        committed: Dict[int, float] = {}
-        # Pre-compute friendly fleets already en route to each enemy
         en_route: Dict[int, float] = {}
         for f in gs.fleets:
             if f.owner == gs.player:
@@ -318,45 +290,62 @@ class AttackAgent:
                     if gs.fleet_toward(f, e):
                         en_route[e.id] = en_route.get(e.id, 0) + f.ships
 
-        # Sort enemy planets by value (production / radius) descending
-        sorted_enemies = sorted(gs.enemies, key=lambda p: -p.production)
+        # Sort enemies: high production, low garrison first
+        enemies_sorted = sorted(
+            gs.enemies,
+            key=lambda p: p.production / (p.ships + 1),
+            reverse=True
+        )
 
-        for src in gs.mine:
-            av = gs.avail(src.id)
-            if av < MIN_FLEET:
-                continue
+        committed: Dict[int, float] = {}
+        src_used:  Dict[int, float] = {}
+        props = []
 
-            best_score, best_prop = -1.0, None
-            best_target_id = -1
-            for target in sorted_enemies:
-                angle, tx, ty, t = gs.aim(src.x, src.y, target, av)
-                if gs.hits_sun(src.x, src.y, tx, ty):
-                    continue
+        for src in sorted(gs.mine, key=lambda p: -p.ships):
+            for _ in range(MAX_FLEETS_PER_SRC):
+                budget = max(0, gs.avail(src.id) - src_used.get(src.id, 0))
+                if budget < MIN_FLEET:
+                    break
 
-                future = target.ships + target.production * t
-                needed = max(MIN_FLEET, int(future * self.RATIO) + 1)
-                already = en_route.get(target.id, 0) + committed.get(target.id, 0)
-                remaining = max(0, needed - already)
-                if remaining == 0 or remaining > av:
-                    continue
+                best_score, best_prop, best_tid = -1.0, None, -1
+                for target in enemies_sorted:
+                    # First pass: estimate travel time with probe
+                    probe = min(budget, max(MIN_FLEET, int(target.ships * ATTACK_RATIO) + 1))
+                    angle, tx, ty, t = gs.aim(src.x, src.y, target, probe)
+                    if gs.hits_sun(src.x, src.y, tx, ty):
+                        continue
+                    # Compute needed ships with travel-time garrison
+                    future = target.ships + target.production * t
+                    needed = max(MIN_FLEET, int(future * ATTACK_RATIO) + 1)
+                    already = en_route.get(target.id, 0) + committed.get(target.id, 0)
+                    remaining = max(0, needed - already)
+                    if remaining == 0 or remaining > budget:
+                        continue
+                    # Re-aim with correct fleet size
+                    angle, tx, ty, _ = gs.aim(src.x, src.y, target, remaining)
+                    if gs.hits_sun(src.x, src.y, tx, ty):
+                        continue
+                    dist = gs.dist(src.x, src.y, tx, ty)
+                    score = target.production / ((dist + 1) * (remaining + 1))
+                    if score > best_score:
+                        best_score = score
+                        best_prop = Proposal(src.id, angle, remaining,
+                                             priority=3.0 + score,
+                                             agent='attack', strict=True)
+                        best_tid = target.id
 
-                dist = gs.dist(src.x, src.y, tx, ty)
-                score = target.production / ((dist + 1) * (remaining + 1))
-                if score > best_score:
-                    best_score = score
-                    best_prop = Proposal(src.id, angle, remaining,
-                                        priority=3.0 + score, agent='attack')
-                    best_target_id = target.id
+                if best_prop is None:
+                    break
 
-            if best_prop is not None:
                 props.append(best_prop)
-                committed[best_target_id] = committed.get(best_target_id, 0) + best_prop.ships
+                committed[best_tid] = committed.get(best_tid, 0) + best_prop.ships
+                src_used[src.id] = src_used.get(src.id, 0) + best_prop.ships
 
         return props
 
 
 class ConsolidationAgent:
-    """Move idle ships from low-production planets toward productive ones."""
+    """Move idle ships from low-production planets to productive ones."""
 
     def propose(self, gs: GameState) -> List[Proposal]:
         if len(gs.mine) < 2:
@@ -369,7 +358,6 @@ class ConsolidationAgent:
             av = gs.avail(src.id)
             if av < 10 or src.production >= avg_prod:
                 continue
-            # Destination: highest production/distance friendly planet
             dest = max(
                 (p for p in gs.mine if p.id != src.id),
                 key=lambda p: p.production / (gs.dist(src.x, src.y, p.x, p.y) + 1),
@@ -382,27 +370,26 @@ class ConsolidationAgent:
                 continue
             angle, tx, ty, _ = gs.aim(src.x, src.y, dest, send)
             if not gs.hits_sun(src.x, src.y, tx, ty):
-                props.append(Proposal(src.id, angle, send, priority=1.0, agent='consolidation'))
+                props.append(Proposal(src.id, angle, send,
+                                      priority=1.0, agent='consolidation', strict=False))
 
         return props
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# COORDINATOR  —  collects proposals, deconflicts ship budgets, returns moves
+# COORDINATOR  —  sole manager of ship reservations
 # ══════════════════════════════════════════════════════════════════════════════
 
 class Coordinator:
     """
-    Blackboard coordinator. Each turn:
-      1. All agents read GameState and emit Proposals.
-      2. Proposals are sorted by descending priority.
-      3. Greedily accepted until no ships remain.
+    Processes proposals in descending priority order.
+    - strict=True  (capture) → skip if insufficient ships
+    - strict=False (defense/consolidation) → send min(requested, available)
     """
 
     def __init__(self):
         self._agents = [
             DefenseAgent(),
-            CometAgent(),
             ExpansionAgent(),
             AttackAgent(),
             ConsolidationAgent(),
@@ -417,18 +404,23 @@ class Coordinator:
             try:
                 all_props.extend(ag.propose(gs))
             except Exception:
-                pass  # never crash; silently skip a broken agent
+                pass
 
         all_props.sort(key=lambda p: p.priority, reverse=True)
 
         moves = []
         for prop in all_props:
             av = gs.avail(prop.from_id)
-            if av < 1:
-                continue
-            send = min(prop.ships, av)
-            if send < 1:
-                continue
+
+            if prop.strict:
+                if av < prop.ships:
+                    continue
+                send = prop.ships
+            else:
+                send = min(prop.ships, av)
+                if send < 1:
+                    continue
+
             gs.reserve(prop.from_id, send)
             moves.append([prop.from_id, prop.angle, int(send)])
 
@@ -439,7 +431,7 @@ class Coordinator:
 # ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════════
 
-_coordinator = Coordinator()   # persists across turns (allows future turn-tracking)
+_coordinator = Coordinator()
 
 
 def agent(obs, config=None):
