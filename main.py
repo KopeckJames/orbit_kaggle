@@ -1,35 +1,38 @@
 """
-Orbit Wars — Multi-Agent Competitive System v3
+Orbit Wars — Multi-Agent Competitive System v4
 
-Architecture (strict blackboard pattern):
-  GameState           — parses obs, orbital math, per-planet reservation
-  DefenseAgent        — reinforce planets under attack             (priority 10)
-  ExpansionAgent      — capture neutral planets, multi-fleet/turn  (priority 5)
-  AttackAgent         — attack enemies w/ travel-time garrison     (priority 3+)
-  ConsolidationAgent  — funnel idle ships to productive planets    (priority 1)
-  Coordinator         — sorts proposals by priority, reserves all ships
+Architecture (blackboard pattern):
+  GameState           — obs parsing, orbital math, budget management
+  DefenseAgent        — reinforce planets under incoming attack          (priority 10)
+  ExpansionAgent      — capture neutrals; production²-weighted scoring  (priority 5-8)
+  AttackAgent         — attack enemies; adaptive ratio based on advantage (priority 3-7)
+  BlitzAgent          — all-in attack when we have overwhelming advantage (priority 6)
+  ConsolidationAgent  — funnel idle ships to productive planets          (priority 1)
+  Coordinator         — priority sort, strict/partial allocation
 
-Key invariant: ONLY the Coordinator calls gs.reserve(). Agents use local
-tracking dicts so they don't double-propose the same target/ships.
-Coordinator uses strict allocation for capture proposals (must send exact
-amount) and partial allocation for defense/consolidation.
+Key fixes vs v3:
+  - SUN_RADIUS = 10.0 (was 5.5)
+  - Rotation check: orbital_r + planet.radius < 50 (was dist < 30)
+  - Fleet speed: logarithmic formula from source (was min(ships,6))
+  - ATTACK_RATIO lowered to 1.15 + dynamic adjustment
+  - Expansion score squares production to prefer high-value planets
+  - BlitzAgent eliminates stragglers when we dominate
 """
 
 import math
 from typing import List, Tuple, Optional, Dict
 
 # ══════════════════════════════════════════════════════════════════════════════
-# CONSTANTS
+# CONSTANTS  (verified against orbit_wars.py source)
 # ══════════════════════════════════════════════════════════════════════════════
-SUN_X, SUN_Y  = 50.0, 50.0
-SUN_RADIUS    = 5.5
-INNER_THRESH  = 30.0        # planets within this dist of sun rotate
-MAX_SPEED     = 6.0         # speed = min(fleet_size, 6) units/turn
-MIN_FLEET     = 6           # minimum fleet for maximum travel speed
-KEEP_SHIPS    = 1           # always keep at least this many on each planet
-AIM_ITERS     = 10          # Newton iterations for rotating-planet intercept
-ATTACK_RATIO  = 1.5         # send 1.5× projected enemy garrison
-MAX_FLEETS_PER_SRC = 4      # max fleets from one planet per turn
+SUN_X, SUN_Y         = 50.0, 50.0
+SUN_RADIUS           = 10.0   # exact value from source
+ROTATION_LIMIT       = 50.0   # planet rotates if orbital_r + radius < 50
+MAX_SPEED            = 6.0    # shipSpeed default
+MIN_FLEET            = 6      # practical minimum fleet size
+KEEP_SHIPS           = 2      # always keep at least this many on each planet
+AIM_ITERS            = 10     # Newton iterations for rotating-planet intercept
+MAX_FLEETS_PER_SRC   = 5      # max fleets from one planet per turn
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -57,7 +60,7 @@ class Proposal:
     def __init__(self, from_id, angle, ships, priority, agent, strict=True):
         self.from_id = from_id;  self.angle = angle
         self.ships = ships;      self.priority = priority
-        self.agent = agent;      self.strict = strict  # exact send required?
+        self.agent = agent;      self.strict = strict
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -99,19 +102,23 @@ class GameState:
 
     @staticmethod
     def speed(ships: int) -> float:
-        return min(float(ships), MAX_SPEED)
+        """Exact formula from orbit_wars.py: logarithmic scale 1→MAX_SPEED."""
+        if ships <= 1:
+            return 1.0
+        ratio = math.log(ships) / math.log(1000)
+        return min(MAX_SPEED, 1.0 + (MAX_SPEED - 1.0) * ratio ** 1.5)
 
     @staticmethod
     def ttime(x1: float, y1: float, x2: float, y2: float, ships: int) -> float:
         d = GameState.dist(x1, y1, x2, y2)
-        s = GameState.speed(ships)
+        s = GameState.speed(max(1, ships))
         return d / s if s > 0 else 1e9
 
     def is_inner(self, p: Planet) -> bool:
-        return self.dist(p.x, p.y, SUN_X, SUN_Y) < INNER_THRESH
+        """Exact condition from source: orbital_r + planet_radius < ROTATION_LIMIT."""
+        return self.dist(p.x, p.y, SUN_X, SUN_Y) + p.radius < ROTATION_LIMIT
 
     def pos_at(self, p: Planet, t: float) -> Tuple[float, float]:
-        """Predicted (x, y) of planet p after t turns."""
         if not self.is_inner(p) or self.angular_velocity == 0:
             return p.x, p.y
         r = self.dist(p.x, p.y, SUN_X, SUN_Y)
@@ -120,11 +127,7 @@ class GameState:
 
     def aim(self, sx: float, sy: float, target: Planet, ships: int
             ) -> Tuple[float, float, float, float]:
-        """
-        Iterative intercept for a rotating planet.
-        Returns (angle_rad, intercept_x, intercept_y, travel_time).
-        Uses correct fleet size for travel-time calculation.
-        """
+        """Iterative intercept. Returns (angle, intercept_x, intercept_y, travel_time)."""
         ships = max(1, ships)
         tx, ty = target.x, target.y
         for _ in range(AIM_ITERS):
@@ -137,6 +140,7 @@ class GameState:
         return math.atan2(ty - sy, tx - sx), tx, ty, t_final
 
     def hits_sun(self, x1: float, y1: float, x2: float, y2: float) -> bool:
+        """Point-to-segment distance < SUN_RADIUS."""
         dx, dy = x2 - x1, y2 - y1
         len2 = dx * dx + dy * dy
         if len2 < 1e-9:
@@ -144,7 +148,7 @@ class GameState:
         t = max(0.0, min(1.0, ((SUN_X - x1) * dx + (SUN_Y - y1) * dy) / len2))
         return self.dist(x1 + t * dx, y1 + t * dy, SUN_X, SUN_Y) < SUN_RADIUS
 
-    # ── Ship budget (managed exclusively by Coordinator) ──────────────────────
+    # ── Ship budget (Coordinator-exclusive) ───────────────────────────────────
     def avail(self, pid: int) -> int:
         p = self._pmap.get(pid)
         if p is None:
@@ -169,7 +173,7 @@ class GameState:
                 total += f.ships
         return total
 
-    # ── Snapshot helpers ──────────────────────────────────────────────────────
+    # ── Economy / phase ───────────────────────────────────────────────────────
     @property
     def my_production(self) -> float:
         return sum(p.production for p in self.mine)
@@ -178,16 +182,46 @@ class GameState:
     def enemy_production(self) -> float:
         return sum(p.production for p in self.enemies)
 
+    @property
+    def my_total_ships(self) -> float:
+        return (sum(p.ships for p in self.mine) +
+                sum(f.ships for f in self.fleets if f.owner == self.player))
+
+    @property
+    def enemy_total_ships(self) -> float:
+        return (sum(p.ships for p in self.enemies) +
+                sum(f.ships for f in self.fleets if f.owner != self.player))
+
+    @property
+    def neutral_fraction(self) -> float:
+        total = len(self.planets)
+        return len(self.neutrals) / total if total > 0 else 0.0
+
+    def attack_ratio(self) -> float:
+        """Adaptive attack ratio: aggressive when we're ahead, cautious when behind."""
+        my_p  = max(1, self.my_production)
+        en_p  = max(1, self.enemy_production)
+        adv = my_p / en_p
+        if adv > 2.0:
+            return 1.05   # dominant — just tip the balance
+        elif adv > 1.3:
+            return 1.15   # winning — modest buffer
+        elif adv > 1.0:
+            return 1.25   # slight lead — cautious
+        else:
+            return 1.35   # behind — conservative (defend first)
+
+    def planet_value(self, p: Planet) -> float:
+        """Score a planet by expected long-term value: production² / ships_needed."""
+        return p.production ** 2 / (p.ships + 1)
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AGENTS  (never call gs.reserve; only read gs.avail as a hint)
+# AGENTS
 # ══════════════════════════════════════════════════════════════════════════════
 
 class DefenseAgent:
-    """
-    Detect incoming enemy fleets, compute shortfall, send minimum reinforcements.
-    Uses strict=False so coordinator sends whatever ships are available.
-    """
+    """Reinforce planets with incoming enemy fleets."""
 
     def propose(self, gs: GameState) -> List[Proposal]:
         props = []
@@ -198,7 +232,6 @@ class DefenseAgent:
             shortfall = int(threat - planet.ships) + KEEP_SHIPS + 1
             if shortfall <= 0:
                 continue
-
             for src in sorted(gs.mine, key=lambda p: gs.dist(p.x, p.y, planet.x, planet.y)):
                 if src.id == planet.id or shortfall <= 0:
                     continue
@@ -207,19 +240,18 @@ class DefenseAgent:
                 if send < 1:
                     continue
                 angle, tx, ty, _ = gs.aim(src.x, src.y, planet, send)
-                if gs.hits_sun(src.x, src.y, tx, ty):
-                    continue
-                props.append(Proposal(src.id, angle, send,
-                                      priority=10.0, agent='defense', strict=False))
-                shortfall -= send
+                if not gs.hits_sun(src.x, src.y, tx, ty):
+                    props.append(Proposal(src.id, angle, send,
+                                          priority=10.0, agent='defense', strict=False))
+                    shortfall -= send
         return props
 
 
 class ExpansionAgent:
     """
-    Capture neutral planets scored by production / (dist × ships_needed).
-    Proposes up to MAX_FLEETS_PER_SRC fleets per source per turn.
-    Uses local source_used tracking (no gs.reserve calls).
+    Capture neutral planets scored by production² / (dist × ships_needed).
+    Prefers high-production static planets (outer ring) — mirrors starter strategy
+    while still targeting rotating planets when paths are clear.
     """
 
     def propose(self, gs: GameState) -> List[Proposal]:
@@ -233,13 +265,15 @@ class ExpansionAgent:
                     if gs.fleet_toward(f, p):
                         en_route[p.id] = en_route.get(p.id, 0) + f.ships
 
-        committed: Dict[int, float] = {}   # target_id → ships this turn
-        src_used:  Dict[int, float] = {}   # src_id → ships this turn (local only)
+        committed: Dict[int, float] = {}
+        src_used:  Dict[int, float] = {}
         props = []
+
+        # Phase modifier: early game → value production more
+        early = gs.neutral_fraction > 0.4
 
         for src in sorted(gs.mine, key=lambda p: -p.ships):
             for _ in range(MAX_FLEETS_PER_SRC):
-                # Local budget estimate (coordinator may reduce this further)
                 budget = max(0, gs.avail(src.id) - src_used.get(src.id, 0))
                 if budget < MIN_FLEET:
                     break
@@ -251,11 +285,19 @@ class ExpansionAgent:
                     remaining = max(0, needed - covered)
                     if remaining == 0 or remaining > budget:
                         continue
+
                     angle, tx, ty, _ = gs.aim(src.x, src.y, target, remaining)
                     if gs.hits_sun(src.x, src.y, tx, ty):
                         continue
+
                     dist = gs.dist(src.x, src.y, tx, ty)
-                    score = target.production / ((dist + 1) * (remaining + 1))
+                    prod = target.production
+                    # production² gives high-value planets a much stronger pull
+                    score = (prod * prod) / ((dist + 1) * (remaining + 1))
+                    # Bonus for static (sun-safe, outer ring) planets
+                    if not gs.is_inner(target):
+                        score *= 1.4
+
                     if score > best_score:
                         best_score = score
                         best_prop = Proposal(src.id, angle, remaining,
@@ -275,13 +317,15 @@ class ExpansionAgent:
 
 class AttackAgent:
     """
-    Attack enemy planets when we can project enough ships to overwhelm garrison.
-    Proposes up to MAX_FLEETS_PER_SRC fleets per source per turn.
+    Attack enemy planets with adaptive ratio based on production advantage.
+    Coordinates multi-source attacks via committed tracking.
     """
 
     def propose(self, gs: GameState) -> List[Proposal]:
         if not gs.enemies:
             return []
+
+        ratio = gs.attack_ratio()
 
         en_route: Dict[int, float] = {}
         for f in gs.fleets:
@@ -290,10 +334,10 @@ class AttackAgent:
                     if gs.fleet_toward(f, e):
                         en_route[e.id] = en_route.get(e.id, 0) + f.ships
 
-        # Sort enemies: high production, low garrison first
+        # Sort enemies: high value (production²/garrison), low garrison first
         enemies_sorted = sorted(
             gs.enemies,
-            key=lambda p: p.production / (p.ships + 1),
+            key=lambda p: p.production ** 2 / (p.ships + 1),
             reverse=True
         )
 
@@ -309,24 +353,24 @@ class AttackAgent:
 
                 best_score, best_prop, best_tid = -1.0, None, -1
                 for target in enemies_sorted:
-                    # First pass: estimate travel time with probe
-                    probe = min(budget, max(MIN_FLEET, int(target.ships * ATTACK_RATIO) + 1))
+                    probe = min(budget, max(MIN_FLEET, int(target.ships * ratio) + 1))
                     angle, tx, ty, t = gs.aim(src.x, src.y, target, probe)
                     if gs.hits_sun(src.x, src.y, tx, ty):
                         continue
-                    # Compute needed ships with travel-time garrison
+
                     future = target.ships + target.production * t
-                    needed = max(MIN_FLEET, int(future * ATTACK_RATIO) + 1)
+                    needed = max(MIN_FLEET, int(future * ratio) + 1)
                     already = en_route.get(target.id, 0) + committed.get(target.id, 0)
                     remaining = max(0, needed - already)
                     if remaining == 0 or remaining > budget:
                         continue
-                    # Re-aim with correct fleet size
+
                     angle, tx, ty, _ = gs.aim(src.x, src.y, target, remaining)
                     if gs.hits_sun(src.x, src.y, tx, ty):
                         continue
+
                     dist = gs.dist(src.x, src.y, tx, ty)
-                    score = target.production / ((dist + 1) * (remaining + 1))
+                    score = (target.production ** 2) / ((dist + 1) * (remaining + 1))
                     if score > best_score:
                         best_score = score
                         best_prop = Proposal(src.id, angle, remaining,
@@ -344,8 +388,50 @@ class AttackAgent:
         return props
 
 
+class BlitzAgent:
+    """
+    When we have a dominant ship/production advantage, send overwhelming force
+    at the highest-value enemy planet to end the game faster.
+    Activates when we have 3× enemy ships and 1.5× enemy production.
+    """
+    SHIP_RATIO    = 3.0
+    PROD_RATIO    = 1.5
+
+    def propose(self, gs: GameState) -> List[Proposal]:
+        if not gs.enemies:
+            return []
+
+        my_s  = gs.my_total_ships
+        en_s  = gs.enemy_total_ships
+        my_p  = gs.my_production
+        en_p  = gs.enemy_production
+
+        if my_s < en_s * self.SHIP_RATIO:
+            return []
+        if my_p < en_p * self.PROD_RATIO:
+            return []
+
+        # Pick the most valuable enemy planet
+        target = max(gs.enemies, key=lambda p: p.production ** 2 / (p.ships + 1))
+
+        # Gather all available ships from all our planets
+        props = []
+        for src in sorted(gs.mine, key=lambda p: -p.ships):
+            av = gs.avail(src.id)
+            if av < MIN_FLEET:
+                continue
+            # Send 70% of available ships at target
+            send = max(MIN_FLEET, int(av * 0.7))
+            angle, tx, ty, _ = gs.aim(src.x, src.y, target, send)
+            if not gs.hits_sun(src.x, src.y, tx, ty):
+                props.append(Proposal(src.id, angle, send,
+                                      priority=6.0, agent='blitz', strict=True))
+
+        return props
+
+
 class ConsolidationAgent:
-    """Move idle ships from low-production planets to productive ones."""
+    """Move ships from idle low-production planets to high-production ones."""
 
     def propose(self, gs: GameState) -> List[Proposal]:
         if len(gs.mine) < 2:
@@ -356,7 +442,7 @@ class ConsolidationAgent:
 
         for src in gs.mine:
             av = gs.avail(src.id)
-            if av < 10 or src.production >= avg_prod:
+            if av < 8 or src.production >= avg_prod:
                 continue
             dest = max(
                 (p for p in gs.mine if p.id != src.id),
@@ -365,7 +451,7 @@ class ConsolidationAgent:
             )
             if dest is None:
                 continue
-            send = int(av * 0.6)
+            send = int(av * 0.65)
             if send < MIN_FLEET:
                 continue
             angle, tx, ty, _ = gs.aim(src.x, src.y, dest, send)
@@ -377,28 +463,26 @@ class ConsolidationAgent:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# COORDINATOR  —  sole manager of ship reservations
+# COORDINATOR
 # ══════════════════════════════════════════════════════════════════════════════
 
 class Coordinator:
     """
-    Processes proposals in descending priority order.
-    - strict=True  (capture) → skip if insufficient ships
-    - strict=False (defense/consolidation) → send min(requested, available)
+    Priority-sorted, budget-enforced allocation:
+      strict=True  → skip if insufficient ships (captures)
+      strict=False → send min(requested, available) (defense/consolidation)
     """
 
     def __init__(self):
         self._agents = [
             DefenseAgent(),
+            BlitzAgent(),
             ExpansionAgent(),
             AttackAgent(),
             ConsolidationAgent(),
         ]
-        self._turn = 0
 
     def decide(self, gs: GameState) -> List:
-        self._turn += 1
-
         all_props: List[Proposal] = []
         for ag in self._agents:
             try:
@@ -411,7 +495,6 @@ class Coordinator:
         moves = []
         for prop in all_props:
             av = gs.avail(prop.from_id)
-
             if prop.strict:
                 if av < prop.ships:
                     continue
@@ -420,7 +503,6 @@ class Coordinator:
                 send = min(prop.ships, av)
                 if send < 1:
                     continue
-
             gs.reserve(prop.from_id, send)
             moves.append([prop.from_id, prop.angle, int(send)])
 
