@@ -1,22 +1,22 @@
 """
-Orbit Wars — Multi-Agent Competitive System v4
+Orbit Wars — Multi-Agent Competitive System v5
 
 Architecture (blackboard pattern):
   GameState           — obs parsing, orbital math, budget management
   DefenseAgent        — reinforce planets under incoming attack          (priority 10)
-  ExpansionAgent      — capture neutrals; production²-weighted scoring  (priority 5-8)
-  AttackAgent         — attack enemies; adaptive ratio based on advantage (priority 3-7)
+  ExpansionAgent      — capture neutrals; travel-time-aware, 5× static  (priority 5-9)
+  AttackAgent         — attack enemies; multi-planet coordination        (priority 3-7)
   BlitzAgent          — all-in attack when we have overwhelming advantage (priority 6)
   ConsolidationAgent  — funnel idle ships to productive planets          (priority 1)
   Coordinator         — priority sort, strict/partial allocation
 
-Key fixes vs v3:
-  - SUN_RADIUS = 10.0 (was 5.5)
-  - Rotation check: orbital_r + planet.radius < 50 (was dist < 30)
-  - Fleet speed: logarithmic formula from source (was min(ships,6))
-  - ATTACK_RATIO lowered to 1.15 + dynamic adjustment
-  - Expansion score squares production to prefer high-value planets
-  - BlitzAgent eliminates stragglers when we dominate
+Key fixes vs v4:
+  - Expansion: travel-time-aware garrison (target accumulates ships while fleet travels)
+  - Expansion: 5× static bonus (was 1.4×) — mirrors starter's focus on outer ring
+  - Expansion: partial sends allowed (strict=False) for multi-planet coordination
+  - Attack: partial sends allowed — multiple planets contribute to same target
+  - Attack: ratio range 1.1–1.5 (more aggressive)
+  - en_route tolerance tightened to 0.12 (fewer false positives)
 """
 
 import math
@@ -198,18 +198,18 @@ class GameState:
         return len(self.neutrals) / total if total > 0 else 0.0
 
     def attack_ratio(self) -> float:
-        """Adaptive attack ratio: aggressive when we're ahead, cautious when behind."""
+        """Adaptive attack ratio: aggressive when ahead, cautious when behind."""
         my_p  = max(1, self.my_production)
         en_p  = max(1, self.enemy_production)
         adv = my_p / en_p
         if adv > 2.0:
-            return 1.05   # dominant — just tip the balance
+            return 1.1    # dominant — slim margin, convert ships to territory fast
         elif adv > 1.3:
-            return 1.15   # winning — modest buffer
+            return 1.2    # winning — confident
         elif adv > 1.0:
-            return 1.25   # slight lead — cautious
+            return 1.35   # slight lead — still push
         else:
-            return 1.35   # behind — conservative (defend first)
+            return 1.5    # behind — need decisive hits
 
     def planet_value(self, p: Planet) -> float:
         """Score a planet by expected long-term value: production² / ships_needed."""
@@ -249,9 +249,10 @@ class DefenseAgent:
 
 class ExpansionAgent:
     """
-    Capture neutral planets scored by production² / (dist × ships_needed).
-    Prefers high-production static planets (outer ring) — mirrors starter strategy
-    while still targeting rotating planets when paths are clear.
+    Capture neutral planets.
+    - Travel-time-aware: garrison grows during flight, so we account for it.
+    - 5× bonus for static outer-ring planets (mirrors starter's strategy).
+    - Partial sends OK (strict=False): multiple planets coordinate on same target.
     """
 
     def propose(self, gs: GameState) -> List[Proposal]:
@@ -262,15 +263,12 @@ class ExpansionAgent:
         for f in gs.fleets:
             if f.owner == gs.player:
                 for p in gs.neutrals:
-                    if gs.fleet_toward(f, p):
+                    if gs.fleet_toward(f, p, tol=0.12):
                         en_route[p.id] = en_route.get(p.id, 0) + f.ships
 
         committed: Dict[int, float] = {}
         src_used:  Dict[int, float] = {}
         props = []
-
-        # Phase modifier: early game → value production more
-        early = gs.neutral_fraction > 0.4
 
         for src in sorted(gs.mine, key=lambda p: -p.ships):
             for _ in range(MAX_FLEETS_PER_SRC):
@@ -280,29 +278,34 @@ class ExpansionAgent:
 
                 best_score, best_prop, best_tid = -1.0, None, -1
                 for target in gs.neutrals:
-                    needed = max(MIN_FLEET, int(target.ships) + 1)
+                    # Estimate travel time and future garrison
+                    angle, tx, ty, t = gs.aim(src.x, src.y, target, max(MIN_FLEET, budget))
+                    if gs.hits_sun(src.x, src.y, tx, ty):
+                        continue
+                    future = target.ships + target.production * t
+                    needed = max(MIN_FLEET, int(future) + 1)
+
                     covered = en_route.get(target.id, 0) + committed.get(target.id, 0)
                     remaining = max(0, needed - covered)
-                    if remaining == 0 or remaining > budget:
-                        continue
+                    if remaining == 0:
+                        continue  # already covered
 
-                    angle, tx, ty, _ = gs.aim(src.x, src.y, target, remaining)
-                    if gs.hits_sun(src.x, src.y, tx, ty):
+                    send = min(budget, remaining)
+                    if send < MIN_FLEET:
                         continue
 
                     dist = gs.dist(src.x, src.y, tx, ty)
                     prod = target.production
-                    # production² gives high-value planets a much stronger pull
-                    score = (prod * prod) / ((dist + 1) * (remaining + 1))
-                    # Bonus for static (sun-safe, outer ring) planets
+                    score = (prod * prod) / ((dist + 1) * (send + 1))
+                    # Static outer-ring planets: 5× bonus (high priority, safe paths)
                     if not gs.is_inner(target):
-                        score *= 1.4
+                        score *= 5.0
 
                     if score > best_score:
                         best_score = score
-                        best_prop = Proposal(src.id, angle, remaining,
+                        best_prop = Proposal(src.id, angle, send,
                                              priority=5.0 + score,
-                                             agent='expansion', strict=True)
+                                             agent='expansion', strict=False)
                         best_tid = target.id
 
                 if best_prop is None:
@@ -317,8 +320,10 @@ class ExpansionAgent:
 
 class AttackAgent:
     """
-    Attack enemy planets with adaptive ratio based on production advantage.
-    Coordinates multi-source attacks via committed tracking.
+    Attack enemy planets.
+    - Multi-planet coordination: partial sends accumulate toward same target.
+    - Travel-time-aware garrison estimate.
+    - More aggressive ratio (1.1–1.5).
     """
 
     def propose(self, gs: GameState) -> List[Proposal]:
@@ -331,10 +336,9 @@ class AttackAgent:
         for f in gs.fleets:
             if f.owner == gs.player:
                 for e in gs.enemies:
-                    if gs.fleet_toward(f, e):
+                    if gs.fleet_toward(f, e, tol=0.12):
                         en_route[e.id] = en_route.get(e.id, 0) + f.ships
 
-        # Sort enemies: high value (production²/garrison), low garrison first
         enemies_sorted = sorted(
             gs.enemies,
             key=lambda p: p.production ** 2 / (p.ships + 1),
@@ -353,7 +357,8 @@ class AttackAgent:
 
                 best_score, best_prop, best_tid = -1.0, None, -1
                 for target in enemies_sorted:
-                    probe = min(budget, max(MIN_FLEET, int(target.ships * ratio) + 1))
+                    # Probe travel time with best-guess fleet size
+                    probe = max(MIN_FLEET, min(budget, int(target.ships * ratio) + 1))
                     angle, tx, ty, t = gs.aim(src.x, src.y, target, probe)
                     if gs.hits_sun(src.x, src.y, tx, ty):
                         continue
@@ -362,20 +367,25 @@ class AttackAgent:
                     needed = max(MIN_FLEET, int(future * ratio) + 1)
                     already = en_route.get(target.id, 0) + committed.get(target.id, 0)
                     remaining = max(0, needed - already)
-                    if remaining == 0 or remaining > budget:
+                    if remaining == 0:
+                        continue  # fully covered
+
+                    # Partial send is allowed — coordinates across source planets
+                    send = min(budget, remaining)
+                    if send < MIN_FLEET:
                         continue
 
-                    angle, tx, ty, _ = gs.aim(src.x, src.y, target, remaining)
+                    angle, tx, ty, _ = gs.aim(src.x, src.y, target, send)
                     if gs.hits_sun(src.x, src.y, tx, ty):
                         continue
 
                     dist = gs.dist(src.x, src.y, tx, ty)
-                    score = (target.production ** 2) / ((dist + 1) * (remaining + 1))
+                    score = (target.production ** 2) / ((dist + 1) * (send + 1))
                     if score > best_score:
                         best_score = score
-                        best_prop = Proposal(src.id, angle, remaining,
+                        best_prop = Proposal(src.id, angle, send,
                                              priority=3.0 + score,
-                                             agent='attack', strict=True)
+                                             agent='attack', strict=False)
                         best_tid = target.id
 
                 if best_prop is None:
